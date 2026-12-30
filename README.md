@@ -1,0 +1,67 @@
+# Endure
+
+Endure is a lightweight, PostgreSQL-backed durable execution engine written in Go. It is an exploration of how distributed systems can preserve workflow progress and transfer execution ownership when workers fail.
+
+## Current state
+
+- Workers register with a manager and receive a unique UUID stored in PostgreSQL.
+- Workers periodically send heartbeats. The manager persists the last heartbeat for each worker.
+- Workers continue attempting heartbeats during network failures and reuse their existing identity when connectivity returns.
+- The run schema records workflow input, status, and worker ownership. A database constraint prevents pending runs from having an owner.
+- Tests cover worker registration, heartbeat handling, and recovery from a simulated network outage.
+
+Work assignment, fencing stale workers, and durable workflow replay are not yet implemented.
+
+## Getting started
+
+Prerequisites: Go 1.27.5, Docker with Compose, and dbmate.
+
+Start PostgreSQL:
+
+```sh
+docker compose up -d
+```
+
+Create a local `.env` file using the development database settings from Docker Compose:
+
+```dotenv
+DATABASE_URL=postgres://admin:password@127.0.0.1:5432/endure?sslmode=disable
+MANAGER_ADDR=127.0.0.1:8080
+MANAGER_URL=http://127.0.0.1:8080
+HEARTBEAT_INTERVAL=5s
+TEST_DATABASE_URL=postgres://admin:password@127.0.0.1:5432/endure_test?sslmode=disable
+```
+
+Apply database migrations:
+
+```sh
+dbmate up
+```
+
+Start the manager and worker in separate terminals, from the repository root:
+
+```sh
+go run ./manager
+```
+
+```sh
+go run ./worker
+```
+
+## Testing
+
+Create and migrate a separate test database:
+
+```sh
+docker compose exec -T postgres createdb -U admin endure_test
+DATABASE_URL="postgres://admin:password@127.0.0.1:5432/endure_test?sslmode=disable" dbmate up
+go test ./...
+```
+
+The fault-injection harness also requires Bash, tmux, Python 3, and curl. To simulate a worker losing connectivity for 15 seconds and verify that it resumes heartbeats under the same UUID:
+
+```sh
+bash scripts/test.sh test-worker-outage 15
+```
+
+To experiment with multiple workers, see `bash scripts/test.sh --help`.

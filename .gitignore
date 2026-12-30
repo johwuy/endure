@@ -1,0 +1,19 @@
+# Go binaries and build output
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+/bin/
+
+# Go workspace files
+go.work
+go.work.sum
+
+# Local environment
+.env
+
+# macOS
+.DS_Store

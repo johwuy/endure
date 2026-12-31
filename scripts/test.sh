@@ -19,13 +19,6 @@ Actions for an active session:
        disconnect-worker WORKER_ID  Cut the worker's connection to the manager. The process keeps running.
        reconnect-worker WORKER_ID   Restore the same worker's connection to the manager.
 
-Scenarios:
-       bash scripts/test.sh test-same-worker-process-resumes-heartbeats WORKER_ID OUTAGE_SECONDS
-       bash scripts/test.sh test-same-worker-process-resumes-heartbeats OUTAGE_SECONDS
-
-Disconnect a worker and verify that the same process resumes heartbeats.
-Pass a worker UUID from a running test session, or pass only a duration to
-start and clean up a temporary test session.
 HELP
 }
 
@@ -37,10 +30,6 @@ case "${1:-}" in
     ;;
   logs|stop|spawn-worker|create-task|kill-worker|disconnect-worker|reconnect-worker)
     exec bash "$scripts_dir/test-support/workers.sh" "$@"
-    ;;
-  test-same-worker-process-resumes-heartbeats)
-    shift
-    exec bash "$scripts_dir/scenarios/test-same-worker-process-resumes-heartbeats.sh" "$@"
     ;;
   -h|--help)
     usage

@@ -12,7 +12,7 @@ Endure is a lightweight, PostgreSQL-backed durable execution engine written in G
 - The run schema records workflow input, status, and worker ownership. A database constraint prevents pending runs from having an owner.
 - The manager assigns the oldest eligible run by creation time, including pending runs and runs assigned to a worker whose heartbeat exceeds `HEARTBEAT_TIMEOUT` (default `30s`).
 - `POST /workers/request-work` accepts `{"worker_id":"<uuid>"}` and returns `200 OK` with `{"run_id":"<uuid>"}` for an existing or newly claimed assignment, or `204 No Content` when no run is available.
-- Tests cover worker registration, heartbeat handling, and recovery from a simulated network outage.
+- Tests cover worker registration, heartbeat handling, and work assignment.
 
 Workflow execution, fencing stale workers, and durable workflow replay are not yet implemented.
 
@@ -63,11 +63,7 @@ DATABASE_URL="postgres://admin:password@127.0.0.1:5432/endure_test?sslmode=disab
 go test ./...
 ```
 
-The fault-injection harness also requires Bash, tmux, Python 3, and curl. To simulate a worker losing connectivity for 15 seconds and verify that it resumes heartbeats under the same UUID:
-
-```sh
-bash scripts/test.sh test-same-worker-process-resumes-heartbeats 15
-```
+The end-to-end harness also requires Bash, tmux, Python 3, and curl.
 
 To create a pending test run, start a test session and run `bash scripts/test.sh create-task`. The command prints the run ID. `bash scripts/test.sh stop` removes runs created by the session.
 

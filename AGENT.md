@@ -2,9 +2,9 @@
 
 When asked to test Endure's manager and worker, use the `tmux` skill.
 
-Start with `bash scripts/test.sh --help` to discover the available actions and scenarios. The help lists what each action does and which arguments it accepts.
+Start with `bash scripts/test.sh --help` to discover the available actions and their arguments.
 
-Use actions to explore a behavior or change a running test session. Reuse an existing scenario when it checks the behavior you need. Agents decide which action sequences are worth saving and maintain the resulting scenarios. Save stable sequences that are likely to be rerun, especially when they can package setup, assertions, and cleanup in one command. Name each scenario for the behavior it verifies.
+Use actions to run a test in tmux and the `db` helper to validate database state. Ask the user before saving an action sequence as a scenario. A saved scenario earns its keep when you want to rerun those exact checks in one command.
 
 The harness uses a migrated local `endure_test` database configured through `TEST_DATABASE_URL` in `.env`. Worker logs are in `/tmp/endure-outage-$(id -u)/worker-*.log`.
 

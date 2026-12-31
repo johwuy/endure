@@ -64,7 +64,7 @@ go test ./...
 The fault-injection harness also requires Bash, tmux, Python 3, and curl. To simulate a worker losing connectivity for 15 seconds and verify that it resumes heartbeats under the same UUID:
 
 ```sh
-bash scripts/test.sh test-worker-outage 15
+bash scripts/test.sh test-same-worker-process-resumes-heartbeats 15
 ```
 
 To create a pending test run, start a test session and run `bash scripts/test.sh create-task`. The command prints the run ID. `bash scripts/test.sh stop` removes runs created by the session.

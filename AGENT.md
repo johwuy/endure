@@ -7,7 +7,7 @@ Use `bash scripts/test.sh` to manage test sessions and run scenarios against a m
 ```sh
 bash scripts/test.sh start 2
 bash scripts/test.sh logs
-bash scripts/test.sh test-worker-outage WORKER_UUID 15
+bash scripts/test.sh test-same-worker-process-resumes-heartbeats WORKER_UUID 15
 bash scripts/test.sh stop
 ```
 
@@ -24,4 +24,4 @@ bash scripts/test.sh kill-worker WORKER_UUID
 
 Disconnect cuts the connection and leaves the worker process running. Reconnect restores the connection to the same process. Kill ends the worker process and keeps its database row available for inspection until `stop`.
 
-To run the outage scenario with a temporary worker, use `bash scripts/test.sh test-worker-outage 15`.
+To verify heartbeat recovery with a temporary worker, use `bash scripts/test.sh test-same-worker-process-resumes-heartbeats 15`.

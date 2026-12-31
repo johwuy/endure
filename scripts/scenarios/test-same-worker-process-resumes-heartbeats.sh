@@ -6,14 +6,14 @@ source "$(dirname "${BASH_SOURCE[0]}")/../test-support/workers.sh"
 if ! { [[ $# -eq 2 ]] && is_uuid "$1" && [[ "$2" =~ ^[0-9]+$ ]]; } &&
    ! { [[ $# -eq 1 ]] && [[ "$1" =~ ^[0-9]+$ ]]; }; then
   cat >&2 <<'HELP'
-Usage: bash scripts/test.sh test-worker-outage WORKER_ID OUTAGE_SECONDS
-       bash scripts/test.sh test-worker-outage OUTAGE_SECONDS
+Usage: bash scripts/test.sh test-same-worker-process-resumes-heartbeats WORKER_ID OUTAGE_SECONDS
+       bash scripts/test.sh test-same-worker-process-resumes-heartbeats OUTAGE_SECONDS
 HELP
   exit 2
 fi
 configure_test_database
 
-run_outage() (
+verify_heartbeat_recovery() (
   id=$1
   duration=$2
   slot=$(worker_slot "$id")
@@ -72,11 +72,11 @@ run_outage() (
 
 
 if [[ $# -eq 2 ]]; then
-  run_outage "$(printf '%s' "$1" | tr 'A-F' 'a-f')" "$2"
+  verify_heartbeat_recovery "$(printf '%s' "$1" | tr 'A-F' 'a-f')" "$2"
 else
   duration=$1
   ENDURE_TEST_DIR="$(mktemp -d /tmp/endure-outage.XXXXXX)/session"
   start_session 1
   trap 'status=$?; stop_session || status=1; rmdir "$(dirname "$ENDURE_TEST_DIR")"; exit "$status"' EXIT
-  run_outage "$(registered_id "$ENDURE_TEST_DIR/worker-1.log")" "$duration"
+  verify_heartbeat_recovery "$(registered_id "$ENDURE_TEST_DIR/worker-1.log")" "$duration"
 fi

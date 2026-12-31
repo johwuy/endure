@@ -15,9 +15,15 @@ import (
 	"github.com/joho/godotenv"
 )
 
-func TestHeartbeatRequiresWorkerID(t *testing.T) {
+func TestHeartbeatValidatesIDs(t *testing.T) {
 	handler := newHandler(nil, defaultHeartbeatTimeout)
-	for _, body := range []string{`{}`, `{"worker_id":null}`, `{"worker_id":1}`, `{"worker_id":"invalid"}`} {
+	for _, body := range []string{
+		`{}`,
+		`{"worker_id":null}`,
+		`{"worker_id":1}`,
+		`{"worker_id":"invalid"}`,
+		`{"worker_id":"00000000-0000-0000-0000-000000000000","run_id":"invalid"}`,
+	} {
 		t.Run(body, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/workers/heartbeat", strings.NewReader(body))
 			rec := httptest.NewRecorder()
@@ -155,6 +161,19 @@ func TestRequestWork(t *testing.T) {
 			t.Fatalf("expected run %s, got status %d and run %s (decode error %v)", wantRunID, rec.Code, work.RunID, err)
 		}
 	}
+	assertOwnership := func(workerID, runID string, wantOwnership bool) {
+		t.Helper()
+		body := strings.NewReader(fmt.Sprintf(`{"worker_id":%q,"run_id":%q}`, workerID, runID))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/workers/heartbeat", body))
+		var response struct {
+			OwnsRun *bool `json:"owns_run"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &response); rec.Code != http.StatusOK ||
+			err != nil || response.OwnsRun == nil || *response.OwnsRun != wantOwnership {
+			t.Fatalf("heartbeat for worker %s and run %s: got %d %s, want owns_run=%t", workerID, runID, rec.Code, rec.Body, wantOwnership)
+		}
+	}
 
 	if rec := request("00000000-0000-0000-0000-000000000000"); rec.Code != http.StatusNotFound {
 		t.Fatalf("unregistered worker returned %d: %s", rec.Code, rec.Body)
@@ -184,6 +203,8 @@ func TestRequestWork(t *testing.T) {
 	}
 	assertAssignment(first.response, runID)
 	assertAssignment(request(first.workerID), runID)
+	assertOwnership(first.workerID, runID, true)
+	assertOwnership(second.workerID, "00000000-0000-0000-0000-000000000000", false)
 	var owner, status string
 	var assignedAt time.Time
 	if err := db.QueryRow(ctx, "SELECT worker_id::text, status, assigned_at FROM runs").Scan(&owner, &status, &assignedAt); err != nil {
@@ -208,6 +229,8 @@ func TestRequestWork(t *testing.T) {
 	}
 
 	assertAssignment(request(second.workerID), runID)
+	assertOwnership(first.workerID, runID, false)
+	assertOwnership(second.workerID, runID, true)
 	var reassignedAt time.Time
 	if err := db.QueryRow(ctx, `
 		SELECT worker_id::text, assigned_at FROM runs WHERE run_id = $1::text::uuid

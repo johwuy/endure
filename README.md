@@ -6,6 +6,7 @@ Endure is a lightweight, PostgreSQL-backed durable execution engine written in G
 
 - Workers register with a manager and receive a unique UUID stored in PostgreSQL.
 - Workers periodically send heartbeats. The manager persists the last heartbeat for each worker.
+- `POST /workers/heartbeat` returns `204 No Content` with only a `worker_id`. With a `run_id`, it returns `200 OK` and an `owns_run` boolean indicating whether the run is still assigned to that worker.
 - Workers continue attempting heartbeats during network failures and reuse their existing identity when connectivity returns.
 - The run schema records workflow input, status, and worker ownership. A database constraint prevents pending runs from having an owner.
 - The manager assigns the oldest eligible run by creation time, including pending runs and runs assigned to a worker whose heartbeat exceeds `HEARTBEAT_TIMEOUT` (default `30s`).

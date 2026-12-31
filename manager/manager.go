@@ -21,6 +21,15 @@ type workerMessage struct {
 	WorkerID pgtype.UUID `json:"worker_id"`
 }
 
+type heartbeatRequest struct {
+	WorkerID pgtype.UUID `json:"worker_id"`
+	RunID    pgtype.UUID `json:"run_id"`
+}
+
+type heartbeatResponse struct {
+	OwnsRun bool `json:"owns_run"`
+}
+
 type workResponse struct {
 	RunID pgtype.UUID `json:"run_id"`
 }
@@ -47,30 +56,35 @@ func newHandler(db *pgxpool.Pool, heartbeatTimeout time.Duration) http.Handler {
 	})
 
 	mux.HandleFunc("POST /workers/heartbeat", func(w http.ResponseWriter, r *http.Request) {
-		var worker workerMessage
-		if err := json.NewDecoder(r.Body).Decode(&worker); err != nil || !worker.WorkerID.Valid {
+		var heartbeat heartbeatRequest
+		if err := json.NewDecoder(r.Body).Decode(&heartbeat); err != nil {
+			http.Error(w, "expected a worker_id UUID and optional run_id UUID", http.StatusBadRequest)
+			return
+		}
+		if !heartbeat.WorkerID.Valid {
 			http.Error(w, "valid worker_id required", http.StatusBadRequest)
 			return
 		}
 
-		result, err := db.Exec(r.Context(), `
-			UPDATE workers
-			SET last_heartbeat = NOW()
-			WHERE worker_id = $1
-		`, worker.WorkerID)
+		response, err := recordHeartbeat(r.Context(), db, heartbeat)
+		if errors.Is(err, pgx.ErrNoRows) {
+			http.Error(w, "worker not found", http.StatusNotFound)
+			return
+		}
 		if err != nil {
 			log.Printf("update heartbeat: %v", err)
 			http.Error(w, "could not update heartbeat", http.StatusInternalServerError)
 			return
 		}
 
-		if result.RowsAffected() == 0 {
-			http.Error(w, "worker not found", http.StatusNotFound)
+		log.Printf("received heartbeat from worker %s", heartbeat.WorkerID)
+		if !heartbeat.RunID.Valid {
+			w.WriteHeader(http.StatusNoContent)
 			return
 		}
 
-		log.Printf("received heartbeat from worker %s", worker.WorkerID)
-		w.WriteHeader(http.StatusNoContent)
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(response)
 	})
 
 	mux.HandleFunc("POST /workers/request-work", func(w http.ResponseWriter, r *http.Request) {
@@ -100,6 +114,36 @@ func newHandler(db *pgxpool.Pool, heartbeatTimeout time.Duration) http.Handler {
 	})
 
 	return mux
+}
+
+func recordHeartbeat(ctx context.Context, db *pgxpool.Pool, heartbeat heartbeatRequest) (heartbeatResponse, error) {
+	var response heartbeatResponse
+	err := pgx.BeginTxFunc(ctx, db, pgx.TxOptions{IsoLevel: pgx.ReadCommitted}, func(tx pgx.Tx) error {
+		result, err := tx.Exec(ctx, `
+			UPDATE workers
+			SET last_heartbeat = clock_timestamp()
+			WHERE worker_id = $1
+		`, heartbeat.WorkerID)
+		if err != nil {
+			return err
+		}
+		if result.RowsAffected() == 0 {
+			return pgx.ErrNoRows
+		}
+		if !heartbeat.RunID.Valid {
+			return nil
+		}
+
+		// Read in a separate statement so a handoff that held the worker lock
+		// and committed while the heartbeat was waiting is visible here.
+		return tx.QueryRow(ctx, `
+			SELECT EXISTS (
+				SELECT 1 FROM runs
+				WHERE run_id = $1 AND worker_id = $2 AND status = 'assigned'
+			)
+		`, heartbeat.RunID, heartbeat.WorkerID).Scan(&response.OwnsRun)
+	})
+	return response, err
 }
 
 func requestWork(ctx context.Context, db *pgxpool.Pool, workerID pgtype.UUID, heartbeatTimeout time.Duration) (workResponse, error) {

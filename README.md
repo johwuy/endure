@@ -12,6 +12,7 @@ Endure is a lightweight, PostgreSQL-backed durable execution engine written in G
 - The run schema records workflow input, status, and worker ownership. A database constraint prevents pending runs from having an owner.
 - The manager assigns the oldest eligible run by creation time, including pending runs and runs assigned to a worker whose heartbeat exceeds `HEARTBEAT_TIMEOUT` (default `30s`).
 - `POST /workers/request-work` accepts `{"worker_id":"<uuid>"}` and returns `200 OK` with `{"run_id":"<uuid>"}` for an existing or newly claimed assignment, or `204 No Content` when no run is available.
+- `POST /workers/complete-run` accepts a `worker_id` and `run_id`. It marks the run completed and returns `204 No Content` if the worker owns the assignment. A retry by the worker that completed the run also returns `204`. A rejected completion returns `409 Conflict`.
 - Tests cover worker registration, heartbeat handling, and work assignment.
 
 Workflow execution, fencing stale workers, and durable workflow replay are not yet implemented.

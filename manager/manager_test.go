@@ -15,21 +15,49 @@ import (
 	"github.com/joho/godotenv"
 )
 
-func TestHeartbeatValidatesIDs(t *testing.T) {
+func TestWorkerEndpointsRejectInvalidBodies(t *testing.T) {
+	const validID = `"00000000-0000-0000-0000-000000000000"`
 	handler := newHandler(nil, defaultHeartbeatTimeout)
-	for _, body := range []string{
-		`{}`,
-		`{"worker_id":null}`,
-		`{"worker_id":1}`,
-		`{"worker_id":"invalid"}`,
-		`{"worker_id":"00000000-0000-0000-0000-000000000000","run_id":"invalid"}`,
+	type invalidBody struct {
+		name string
+		body string
+	}
+	common := []invalidBody{
+		{"empty body", ""},
+		{"malformed JSON", `{"worker_id":` + validID},
+		{"non-object body", `[]`},
+		{"missing worker ID", `{}`},
+		{"null worker ID", `{"worker_id":null}`},
+		{"numeric worker ID", `{"worker_id":1}`},
+		{"invalid worker UUID", `{"worker_id":"invalid"}`},
+	}
+	invalidRunIDs := []invalidBody{
+		{"boolean run ID", `{"worker_id":` + validID + `,"run_id":false}`},
+		{"invalid run UUID", `{"worker_id":` + validID + `,"run_id":"invalid"}`},
+	}
+	completionOnly := []invalidBody{
+		{"missing run ID", `{"worker_id":` + validID + `}`},
+		{"null run ID", `{"worker_id":` + validID + `,"run_id":null}`},
+		{"missing worker ID with valid run ID", `{"run_id":` + validID + `}`},
+	}
+	for _, endpoint := range []struct {
+		name  string
+		extra []invalidBody
+	}{
+		{name: "heartbeat", extra: invalidRunIDs},
+		{name: "request-work"},
+		{name: "complete-run", extra: append(invalidRunIDs, completionOnly...)},
 	} {
-		t.Run(body, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodPost, "/workers/heartbeat", strings.NewReader(body))
-			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, req)
-			if rec.Code != http.StatusBadRequest {
-				t.Fatalf("got status %d, want %d", rec.Code, http.StatusBadRequest)
+		t.Run(endpoint.name, func(t *testing.T) {
+			for _, test := range append(common, endpoint.extra...) {
+				t.Run(test.name, func(t *testing.T) {
+					req := httptest.NewRequest(http.MethodPost, "/workers/"+endpoint.name, strings.NewReader(test.body))
+					rec := httptest.NewRecorder()
+					handler.ServeHTTP(rec, req)
+					if rec.Code != http.StatusBadRequest {
+						t.Fatalf("got %d (%s), want %d for body %q", rec.Code, rec.Body, http.StatusBadRequest, test.body)
+					}
+				})
 			}
 		})
 	}
@@ -174,6 +202,15 @@ func TestRequestWork(t *testing.T) {
 			t.Fatalf("heartbeat for worker %s and run %s: got %d %s, want owns_run=%t", workerID, runID, rec.Code, rec.Body, wantOwnership)
 		}
 	}
+	assertCompletion := func(workerID, runID string, wantStatus int) {
+		t.Helper()
+		body := strings.NewReader(fmt.Sprintf(`{"worker_id":%q,"run_id":%q}`, workerID, runID))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/workers/complete-run", body))
+		if rec.Code != wantStatus {
+			t.Fatalf("completion returned %d, want %d: %s", rec.Code, wantStatus, rec.Body)
+		}
+	}
 
 	if rec := request("00000000-0000-0000-0000-000000000000"); rec.Code != http.StatusNotFound {
 		t.Fatalf("unregistered worker returned %d: %s", rec.Code, rec.Body)
@@ -231,6 +268,8 @@ func TestRequestWork(t *testing.T) {
 	assertAssignment(request(second.workerID), runID)
 	assertOwnership(first.workerID, runID, false)
 	assertOwnership(second.workerID, runID, true)
+	assertCompletion(first.workerID, runID, http.StatusConflict)
+	assertCompletion(second.workerID, pendingRunID, http.StatusConflict)
 	var reassignedAt time.Time
 	if err := db.QueryRow(ctx, `
 		SELECT worker_id::text, assigned_at FROM runs WHERE run_id = $1::text::uuid
@@ -240,5 +279,16 @@ func TestRequestWork(t *testing.T) {
 	if owner != second.workerID || !reassignedAt.After(assignedAt) {
 		t.Fatalf("unexpected reassignment: worker %s, assigned at %v", owner, reassignedAt)
 	}
-	assertAssignment(request(first.workerID), pendingRunID)
+
+	assertCompletion(second.workerID, runID, http.StatusNoContent)
+	assertCompletion(second.workerID, runID, http.StatusNoContent)
+	assertCompletion(first.workerID, runID, http.StatusConflict)
+	if err := db.QueryRow(ctx, "SELECT status FROM runs WHERE run_id = $1::text::uuid", runID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != "completed" {
+		t.Fatalf("expected completed run, got status %s", status)
+	}
+	assertOwnership(second.workerID, runID, false)
+	assertAssignment(request(second.workerID), pendingRunID)
 }

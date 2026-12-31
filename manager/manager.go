@@ -22,8 +22,8 @@ type workerMessage struct {
 }
 
 type heartbeatRequest struct {
-	WorkerID pgtype.UUID `json:"worker_id"`
-	RunID    pgtype.UUID `json:"run_id"`
+	WorkerID pgtype.UUID  `json:"worker_id"`
+	RunID    *pgtype.UUID `json:"run_id,omitempty"`
 }
 
 type heartbeatResponse struct {
@@ -32,6 +32,11 @@ type heartbeatResponse struct {
 
 type workResponse struct {
 	RunID pgtype.UUID `json:"run_id"`
+}
+
+type completionRequest struct {
+	WorkerID pgtype.UUID `json:"worker_id"`
+	RunID    pgtype.UUID `json:"run_id"`
 }
 
 func newHandler(db *pgxpool.Pool, heartbeatTimeout time.Duration) http.Handler {
@@ -78,7 +83,7 @@ func newHandler(db *pgxpool.Pool, heartbeatTimeout time.Duration) http.Handler {
 		}
 
 		log.Printf("received heartbeat from worker %s", heartbeat.WorkerID)
-		if !heartbeat.RunID.Valid {
+		if heartbeat.RunID == nil {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
@@ -113,7 +118,52 @@ func newHandler(db *pgxpool.Pool, heartbeatTimeout time.Duration) http.Handler {
 		json.NewEncoder(w).Encode(work)
 	})
 
+	mux.HandleFunc("POST /workers/complete-run", func(w http.ResponseWriter, r *http.Request) {
+		var completion completionRequest
+		if err := json.NewDecoder(r.Body).Decode(&completion); err != nil || !completion.WorkerID.Valid || !completion.RunID.Valid {
+			http.Error(w, "valid worker_id and run_id required", http.StatusBadRequest)
+			return
+		}
+
+		completed, err := completeRun(r.Context(), db, completion)
+		if err != nil {
+			log.Printf("complete run: %v", err)
+			http.Error(w, "could not complete run", http.StatusInternalServerError)
+			return
+		}
+		if !completed {
+			http.Error(w, "run is not assigned to this worker", http.StatusConflict)
+			return
+		}
+
+		w.WriteHeader(http.StatusNoContent)
+	})
+
 	return mux
+}
+
+func completeRun(ctx context.Context, db *pgxpool.Pool, completion completionRequest) (bool, error) {
+	result, err := db.Exec(ctx, `
+		UPDATE runs
+		SET status = 'completed'
+		WHERE run_id = $1 AND worker_id = $2 AND status = 'assigned'
+	`, completion.RunID, completion.WorkerID)
+	if err != nil {
+		return false, err
+	}
+	if result.RowsAffected() > 0 {
+		return true, nil
+	}
+
+	// A retry can arrive after the first response was lost.
+	var completed bool
+	err = db.QueryRow(ctx, `
+		SELECT EXISTS (
+			SELECT 1 FROM runs
+			WHERE run_id = $1 AND worker_id = $2 AND status = 'completed'
+		)
+	`, completion.RunID, completion.WorkerID).Scan(&completed)
+	return completed, err
 }
 
 func recordHeartbeat(ctx context.Context, db *pgxpool.Pool, heartbeat heartbeatRequest) (heartbeatResponse, error) {
@@ -130,7 +180,7 @@ func recordHeartbeat(ctx context.Context, db *pgxpool.Pool, heartbeat heartbeatR
 		if result.RowsAffected() == 0 {
 			return pgx.ErrNoRows
 		}
-		if !heartbeat.RunID.Valid {
+		if heartbeat.RunID == nil {
 			return nil
 		}
 
@@ -141,7 +191,7 @@ func recordHeartbeat(ctx context.Context, db *pgxpool.Pool, heartbeat heartbeatR
 				SELECT 1 FROM runs
 				WHERE run_id = $1 AND worker_id = $2 AND status = 'assigned'
 			)
-		`, heartbeat.RunID, heartbeat.WorkerID).Scan(&response.OwnsRun)
+		`, *heartbeat.RunID, heartbeat.WorkerID).Scan(&response.OwnsRun)
 	})
 	return response, err
 }

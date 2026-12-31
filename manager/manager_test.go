@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -202,7 +204,7 @@ func TestRequestWork(t *testing.T) {
 			t.Fatalf("heartbeat for worker %s and run %s: got %d %s, want owns_run=%t", workerID, runID, rec.Code, rec.Body, wantOwnership)
 		}
 	}
-	assertCompletion := func(workerID, runID string, wantStatus int) {
+	assertCompletion := func(t *testing.T, workerID, runID string, wantStatus int) {
 		t.Helper()
 		body := strings.NewReader(fmt.Sprintf(`{"worker_id":%q,"run_id":%q}`, workerID, runID))
 		rec := httptest.NewRecorder()
@@ -268,8 +270,8 @@ func TestRequestWork(t *testing.T) {
 	assertAssignment(request(second.workerID), runID)
 	assertOwnership(first.workerID, runID, false)
 	assertOwnership(second.workerID, runID, true)
-	assertCompletion(first.workerID, runID, http.StatusConflict)
-	assertCompletion(second.workerID, pendingRunID, http.StatusConflict)
+	assertCompletion(t, first.workerID, runID, http.StatusConflict)
+	assertCompletion(t, second.workerID, pendingRunID, http.StatusConflict)
 	var reassignedAt time.Time
 	if err := db.QueryRow(ctx, `
 		SELECT worker_id::text, assigned_at FROM runs WHERE run_id = $1::text::uuid
@@ -280,15 +282,43 @@ func TestRequestWork(t *testing.T) {
 		t.Fatalf("unexpected reassignment: worker %s, assigned at %v", owner, reassignedAt)
 	}
 
-	assertCompletion(second.workerID, runID, http.StatusNoContent)
-	assertCompletion(second.workerID, runID, http.StatusNoContent)
-	assertCompletion(first.workerID, runID, http.StatusConflict)
-	if err := db.QueryRow(ctx, "SELECT status FROM runs WHERE run_id = $1::text::uuid", runID).Scan(&status); err != nil {
-		t.Fatal(err)
-	}
-	if status != "completed" {
-		t.Fatalf("expected completed run, got status %s", status)
-	}
+	t.Run("retry after losing the completion response", func(t *testing.T) {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			// Run the real handler but close the connection before forwarding its response.
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, r)
+			if rec.Code != http.StatusNoContent {
+				t.Errorf("initial completion generated %d, want %d", rec.Code, http.StatusNoContent)
+			}
+			conn, _, err := http.NewResponseController(w).Hijack()
+			if err != nil {
+				t.Errorf("drop completion response: %v", err)
+				return
+			}
+			conn.Close()
+		}))
+		defer server.Close()
+
+		client := server.Client()
+		client.Timeout = 5 * time.Second
+		payload := fmt.Sprintf(`{"worker_id":%q,"run_id":%q}`, second.workerID, runID)
+		resp, err := client.Post(server.URL+"/workers/complete-run", "application/json", strings.NewReader(payload))
+		if resp != nil {
+			resp.Body.Close()
+		}
+		if !errors.Is(err, io.EOF) {
+			t.Fatalf("expected connection to close without a response, got %v", err)
+		}
+		var persistedStatus string
+		if err := db.QueryRow(ctx, "SELECT status FROM runs WHERE run_id = $1::text::uuid", runID).Scan(&persistedStatus); err != nil {
+			t.Fatal(err)
+		}
+		if persistedStatus != "completed" {
+			t.Fatalf("expected completed run before retry, got status %s", persistedStatus)
+		}
+		assertCompletion(t, second.workerID, runID, http.StatusNoContent)
+	})
+	assertCompletion(t, first.workerID, runID, http.StatusConflict)
 	assertOwnership(second.workerID, runID, false)
 	assertAssignment(request(second.workerID), pendingRunID)
 }

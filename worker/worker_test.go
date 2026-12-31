@@ -39,7 +39,106 @@ func TestRegisterAndHeartbeat(t *testing.T) {
 	if err != nil || id != expectedID {
 		t.Fatalf("registration returned worker %s, error %v", id, err)
 	}
-	if err := heartbeat(client, "http://manager", id); err != nil {
-		t.Fatal(err)
+	if ok, err := heartbeat(client, "http://manager", id, ""); err != nil || !ok {
+		t.Fatalf("idle heartbeat returned %t, error %v", ok, err)
+	}
+}
+
+func TestPollWorkTracksAssignment(t *testing.T) {
+	const workerID = "f4af669f-f14e-4f49-977b-1b4f347efeb0"
+	const firstRun = "cc2c335c-cca4-4a0d-9ed3-10f493f791c0"
+	const nextRun = "bd33c104-e341-4ce7-86db-d267ef506529"
+	const heartbeatPath = "/workers/heartbeat"
+	const workPath = "/workers/request-work"
+
+	type exchange struct {
+		path    string
+		runID   string
+		status  int
+		payload string
+	}
+	ticks := []struct {
+		name      string
+		calls     []exchange
+		wantRun   string
+		wantError bool
+	}{
+		{
+			name: "idle queue",
+			calls: []exchange{
+				{heartbeatPath, "", http.StatusNoContent, ""},
+				{workPath, "", http.StatusNoContent, ""},
+			},
+		},
+		{
+			name: "receive assignment",
+			calls: []exchange{
+				{heartbeatPath, "", http.StatusNoContent, ""},
+				{workPath, "", http.StatusOK, `{"run_id":"` + firstRun + `"}`},
+			},
+			wantRun: firstRun,
+		},
+		{
+			name:    "retain assignment",
+			calls:   []exchange{{heartbeatPath, firstRun, http.StatusOK, `{"owns_run":true}`}},
+			wantRun: firstRun,
+		},
+		{
+			name:      "retain assignment when heartbeat fails",
+			calls:     []exchange{{heartbeatPath, firstRun, http.StatusServiceUnavailable, ""}},
+			wantRun:   firstRun,
+			wantError: true,
+		},
+		{
+			name: "discard assignment even if requesting new work fails",
+			calls: []exchange{
+				{heartbeatPath, firstRun, http.StatusOK, `{"owns_run":false}`},
+				{workPath, "", http.StatusServiceUnavailable, ""},
+			},
+			wantError: true,
+		},
+		{
+			name: "receive replacement assignment",
+			calls: []exchange{
+				{heartbeatPath, "", http.StatusNoContent, ""},
+				{workPath, "", http.StatusOK, `{"run_id":"` + nextRun + `"}`},
+			},
+			wantRun: nextRun,
+		},
+	}
+
+	poller := worker{id: workerID}
+	for _, tick := range ticks {
+		t.Run(tick.name, func(t *testing.T) {
+			calls := 0
+			handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if calls >= len(tick.calls) {
+					t.Fatalf("unexpected request to %s", r.URL.Path)
+				}
+				want := tick.calls[calls]
+				calls++
+				var body map[string]string
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Fatal(err)
+				}
+				sentRun, hasRun := body["run_id"]
+				if r.Method != http.MethodPost || r.URL.Path != want.path ||
+					body["worker_id"] != workerID || sentRun != want.runID || hasRun != (want.runID != "") {
+					t.Fatalf("request %d was %s %s with %v, want POST %s with run %q", calls, r.Method, r.URL.Path, body, want.path, want.runID)
+				}
+				if r.URL.Path == workPath && poller.runID != "" {
+					t.Fatalf("requested work while still assigned to %s", poller.runID)
+				}
+				w.WriteHeader(want.status)
+				if want.payload != "" {
+					_, _ = w.Write([]byte(want.payload))
+				}
+			})
+			client := &http.Client{Transport: handlerTransport{handler: handler}}
+			err := poller.pollWork(client, "http://manager")
+			if poller.runID != tick.wantRun || (err != nil) != tick.wantError || calls != len(tick.calls) {
+				t.Fatalf("poll left worker with run %q, error %v, after %d of %d expected requests", poller.runID, err, calls, len(tick.calls))
+			}
+		})
 	}
 }

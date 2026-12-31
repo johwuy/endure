@@ -16,6 +16,12 @@ import (
 
 type workerMessage struct {
 	WorkerID string `json:"worker_id"`
+	RunID    string `json:"run_id,omitempty"`
+}
+
+type worker struct {
+	id    string
+	runID string
 }
 
 func register(client *http.Client, managerURL string) (string, error) {
@@ -44,26 +50,96 @@ func register(client *http.Client, managerURL string) (string, error) {
 	return worker.WorkerID, nil
 }
 
-func heartbeat(client *http.Client, managerURL string, workerID string) error {
-	body, err := json.Marshal(workerMessage{WorkerID: workerID})
+func heartbeat(client *http.Client, managerURL, workerID, runID string) (bool, error) {
+	resp, err := postWorkerMessage(client, managerURL+"/workers/heartbeat", workerMessage{
+		WorkerID: workerID,
+		RunID:    runID,
+	})
 	if err != nil {
-		return err
-	}
-
-	req, err := http.NewRequest(http.MethodPost, managerURL+"/workers/heartbeat", bytes.NewReader(body))
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-
-	resp, err := client.Do(req)
-	if err != nil {
-		return err
+		return false, err
 	}
 	defer resp.Body.Close()
 
-	if resp.StatusCode != http.StatusNoContent {
-		return fmt.Errorf("heartbeat failed: %s", resp.Status)
+	if runID == "" && resp.StatusCode == http.StatusNoContent {
+		return true, nil
+	}
+	if runID == "" || resp.StatusCode != http.StatusOK {
+		return false, fmt.Errorf("unexpected status %s", resp.Status)
+	}
+
+	var ownership struct {
+		OwnsRun *bool `json:"owns_run"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&ownership); err != nil {
+		return false, err
+	}
+	if ownership.OwnsRun == nil {
+		return false, errors.New("manager omitted owns_run")
+	}
+	return *ownership.OwnsRun, nil
+}
+
+func requestWork(client *http.Client, managerURL, workerID string) (string, error) {
+	resp, err := postWorkerMessage(client, managerURL+"/workers/request-work", workerMessage{WorkerID: workerID})
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	switch resp.StatusCode {
+	case http.StatusNoContent:
+		return "", nil
+	case http.StatusOK:
+		var work struct {
+			RunID string `json:"run_id"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&work); err != nil {
+			return "", err
+		}
+		if work.RunID == "" {
+			return "", errors.New("manager omitted run_id")
+		}
+		return work.RunID, nil
+	default:
+		return "", fmt.Errorf("unexpected status %s", resp.Status)
+	}
+}
+
+func postWorkerMessage(client *http.Client, url string, message workerMessage) (*http.Response, error) {
+	body, err := json.Marshal(message)
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequest(http.MethodPost, url, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	return client.Do(req)
+}
+
+func (w *worker) pollWork(client *http.Client, managerURL string) error {
+	ownsRun, err := heartbeat(client, managerURL, w.id, w.runID)
+	if err != nil {
+		return fmt.Errorf("heartbeat: %w", err)
+	}
+	log.Printf("heartbeat sent (worker %s)", w.id)
+
+	if w.runID != "" {
+		if ownsRun {
+			return nil
+		}
+		log.Printf("lost assignment for run %s (worker %s)", w.runID, w.id)
+		w.runID = ""
+	}
+
+	nextRunID, err := requestWork(client, managerURL, w.id)
+	if err != nil {
+		return fmt.Errorf("request work: %w", err)
+	}
+	w.runID = nextRunID
+	if w.runID != "" {
+		log.Printf("assigned run %s (worker %s)", w.runID, w.id)
 	}
 	return nil
 }
@@ -98,11 +174,10 @@ func main() {
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
+	w := worker{id: workerID}
 	for range ticker.C {
-		if err := heartbeat(client, managerURL, workerID); err != nil {
-			log.Printf("heartbeat: %v", err)
-			continue
+		if err := w.pollWork(client, managerURL); err != nil {
+			log.Print(err)
 		}
-		log.Printf("heartbeat sent (worker %s)", workerID)
 	}
 }

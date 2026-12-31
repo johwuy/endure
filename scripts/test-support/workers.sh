@@ -303,13 +303,6 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
       configure_test_database
       create_task
       ;;
-    logs)
-      if [[ ! -f "$ENDURE_TEST_DIR/manager.log" ]]; then
-        echo "Start a worker test session before watching the manager log." >&2
-        exit 1
-      fi
-      exec tail -n 40 -f "$ENDURE_TEST_DIR/manager.log"
-      ;;
     stop)
       if [[ -d "$ENDURE_TEST_DIR" ]]; then
         configure_test_database

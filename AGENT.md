@@ -6,7 +6,7 @@ Start with `bash scripts/test.sh --help` to discover the available actions and t
 
 Use actions to run a test in tmux and the `db` helper to validate database state. Ask the user before saving an action sequence as a scenario. A saved scenario earns its keep when you want to rerun those exact checks in one command.
 
-The harness uses a migrated local `endure_test` database configured through `TEST_DATABASE_URL` in `.env`. Worker logs are in `/tmp/endure-outage-$(id -u)/worker-*.log`.
+The harness uses a migrated local `endure_test` database configured through `TEST_DATABASE_URL` in `.env`. For debugging, open `manager.log` or `worker-*.log` in `/tmp/endure-outage-$(id -u)/`.
 
 ## Inspect test database state
 

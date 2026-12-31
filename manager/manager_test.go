@@ -142,6 +142,35 @@ func testDatabaseConfig(t *testing.T) *pgxpool.Config {
 	return config
 }
 
+func postAndDropResponse(t *testing.T, handler http.Handler, path, payload string, wantStatus int) {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Run the real handler but close the connection before forwarding its response.
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, r)
+		if rec.Code != wantStatus {
+			t.Errorf("initial request generated %d, want %d", rec.Code, wantStatus)
+		}
+		conn, _, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Errorf("drop response: %v", err)
+			return
+		}
+		conn.Close()
+	}))
+	defer server.Close()
+
+	client := server.Client()
+	client.Timeout = 5 * time.Second
+	resp, err := client.Post(server.URL+path, "application/json", strings.NewReader(payload))
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if !errors.Is(err, io.EOF) {
+		t.Fatalf("expected connection to close without a response, got %v", err)
+	}
+}
+
 func TestRequestWork(t *testing.T) {
 	config := testDatabaseConfig(t)
 	schema := fmt.Sprintf("request_work_test_%d", time.Now().UnixNano())
@@ -184,7 +213,7 @@ func TestRequestWork(t *testing.T) {
 		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/workers/request-work", body))
 		return rec
 	}
-	assertAssignment := func(rec *httptest.ResponseRecorder, wantRunID string) {
+	assertAssignment := func(t *testing.T, rec *httptest.ResponseRecorder, wantRunID string) {
 		t.Helper()
 		var work workResponse
 		if err := json.NewDecoder(rec.Body).Decode(&work); err != nil || rec.Code != http.StatusOK || work.RunID.String() != wantRunID {
@@ -240,8 +269,8 @@ func TestRequestWork(t *testing.T) {
 	if first.response.Code != http.StatusOK || second.response.Code != http.StatusNoContent {
 		t.Fatalf("expected one assignment and one empty result, got %d and %d", first.response.Code, second.response.Code)
 	}
-	assertAssignment(first.response, runID)
-	assertAssignment(request(first.workerID), runID)
+	assertAssignment(t, first.response, runID)
+	assertAssignment(t, request(first.workerID), runID)
 	assertOwnership(first.workerID, runID, true)
 	assertOwnership(second.workerID, "00000000-0000-0000-0000-000000000000", false)
 	var owner, status string
@@ -267,7 +296,7 @@ func TestRequestWork(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	assertAssignment(request(second.workerID), runID)
+	assertAssignment(t, request(second.workerID), runID)
 	assertOwnership(first.workerID, runID, false)
 	assertOwnership(second.workerID, runID, true)
 	assertCompletion(t, first.workerID, runID, http.StatusConflict)
@@ -283,32 +312,8 @@ func TestRequestWork(t *testing.T) {
 	}
 
 	t.Run("retry after losing the completion response", func(t *testing.T) {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			// Run the real handler but close the connection before forwarding its response.
-			rec := httptest.NewRecorder()
-			handler.ServeHTTP(rec, r)
-			if rec.Code != http.StatusNoContent {
-				t.Errorf("initial completion generated %d, want %d", rec.Code, http.StatusNoContent)
-			}
-			conn, _, err := http.NewResponseController(w).Hijack()
-			if err != nil {
-				t.Errorf("drop completion response: %v", err)
-				return
-			}
-			conn.Close()
-		}))
-		defer server.Close()
-
-		client := server.Client()
-		client.Timeout = 5 * time.Second
 		payload := fmt.Sprintf(`{"worker_id":%q,"run_id":%q}`, second.workerID, runID)
-		resp, err := client.Post(server.URL+"/workers/complete-run", "application/json", strings.NewReader(payload))
-		if resp != nil {
-			resp.Body.Close()
-		}
-		if !errors.Is(err, io.EOF) {
-			t.Fatalf("expected connection to close without a response, got %v", err)
-		}
+		postAndDropResponse(t, handler, "/workers/complete-run", payload, http.StatusNoContent)
 		var persistedStatus string
 		if err := db.QueryRow(ctx, "SELECT status FROM runs WHERE run_id = $1::text::uuid", runID).Scan(&persistedStatus); err != nil {
 			t.Fatal(err)
@@ -320,5 +325,36 @@ func TestRequestWork(t *testing.T) {
 	})
 	assertCompletion(t, first.workerID, runID, http.StatusConflict)
 	assertOwnership(second.workerID, runID, false)
-	assertAssignment(request(second.workerID), pendingRunID)
+
+	t.Run("retry after losing the work assignment response", func(t *testing.T) {
+		payload := fmt.Sprintf(`{"worker_id":%q}`, second.workerID)
+		postAndDropResponse(t, handler, "/workers/request-work", payload, http.StatusOK)
+
+		var assignedRunID string
+		if err := db.QueryRow(ctx, `
+			SELECT run_id::text FROM runs WHERE worker_id = $1::text::uuid AND status = 'assigned'
+		`, second.workerID).Scan(&assignedRunID); err != nil {
+			t.Fatal(err)
+		}
+		if assignedRunID != pendingRunID {
+			t.Fatalf("expected persisted assignment %s before retry, got %s", pendingRunID, assignedRunID)
+		}
+
+		var otherRunID string
+		if err := db.QueryRow(ctx, `
+			INSERT INTO runs (workflow_name, input) VALUES ('test', '{}') RETURNING run_id::text
+		`).Scan(&otherRunID); err != nil {
+			t.Fatal(err)
+		}
+		assertAssignment(t, request(second.workerID), assignedRunID)
+		var stillPending bool
+		if err := db.QueryRow(ctx, `
+			SELECT status = 'pending' AND worker_id IS NULL FROM runs WHERE run_id = $1::text::uuid
+		`, otherRunID).Scan(&stillPending); err != nil {
+			t.Fatal(err)
+		}
+		if !stillPending {
+			t.Fatalf("retry also changed pending run %s", otherRunID)
+		}
+	})
 }

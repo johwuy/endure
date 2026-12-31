@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,7 +16,7 @@ import (
 )
 
 func TestHeartbeatRequiresWorkerID(t *testing.T) {
-	handler := newHandler(nil)
+	handler := newHandler(nil, defaultHeartbeatTimeout)
 	for _, body := range []string{`{}`, `{"worker_id":null}`, `{"worker_id":1}`, `{"worker_id":"invalid"}`} {
 		t.Run(body, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodPost, "/workers/heartbeat", strings.NewReader(body))
@@ -29,21 +30,7 @@ func TestHeartbeatRequiresWorkerID(t *testing.T) {
 }
 
 func TestRegisterAndHeartbeat(t *testing.T) {
-	if err := godotenv.Load("../.env"); err != nil && !os.IsNotExist(err) {
-		t.Fatal(err)
-	}
-	databaseURL := os.Getenv("TEST_DATABASE_URL")
-	if databaseURL == "" {
-		t.Skip("TEST_DATABASE_URL is not set")
-	}
-
-	config, err := pgxpool.ParseConfig(databaseURL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if config.ConnConfig.Database != "endure_test" {
-		t.Fatal("TEST_DATABASE_URL must point to endure_test")
-	}
+	config := testDatabaseConfig(t)
 
 	ctx := context.Background()
 	db, err := pgxpool.NewWithConfig(ctx, config)
@@ -52,9 +39,7 @@ func TestRegisterAndHeartbeat(t *testing.T) {
 	}
 	defer db.Close()
 
-	// TEST_DATABASE_URL must point to a database initialized with dbmate.
-
-	handler := newHandler(db)
+	handler := newHandler(db, defaultHeartbeatTimeout)
 	rec := httptest.NewRecorder()
 	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/workers/register", nil))
 	if rec.Code != http.StatusCreated {
@@ -98,4 +83,139 @@ func TestRegisterAndHeartbeat(t *testing.T) {
 	if updated.Before(initial) {
 		t.Fatalf("heartbeat was not refreshed: initial %v, updated %v", initial, updated)
 	}
+}
+
+func testDatabaseConfig(t *testing.T) *pgxpool.Config {
+	t.Helper()
+	if err := godotenv.Load("../.env"); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	databaseURL := os.Getenv("TEST_DATABASE_URL")
+	if databaseURL == "" {
+		t.Skip("TEST_DATABASE_URL is not set")
+	}
+
+	config, err := pgxpool.ParseConfig(databaseURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.ConnConfig.Database != "endure_test" {
+		t.Fatal("TEST_DATABASE_URL must point to endure_test")
+	}
+
+	return config
+}
+
+func TestRequestWork(t *testing.T) {
+	config := testDatabaseConfig(t)
+	schema := fmt.Sprintf("request_work_test_%d", time.Now().UnixNano())
+	config.ConnConfig.RuntimeParams["search_path"] = schema
+
+	ctx := context.Background()
+	db, err := pgxpool.NewWithConfig(ctx, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	if _, err := db.Exec(ctx, "CREATE SCHEMA "+schema); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if _, err := db.Exec(ctx, "DROP SCHEMA "+schema+" CASCADE"); err != nil {
+			t.Errorf("drop test schema: %v", err)
+		}
+	}()
+	if _, err := db.Exec(ctx, `
+		CREATE TABLE workers (LIKE public.workers INCLUDING ALL);
+		CREATE TABLE runs (LIKE public.runs INCLUDING ALL);
+		ALTER TABLE runs ADD FOREIGN KEY (worker_id) REFERENCES workers(worker_id);
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	var runID string
+	if err := db.QueryRow(ctx, `
+		INSERT INTO runs (workflow_name, input) VALUES ('test', '{}') RETURNING run_id::text
+	`).Scan(&runID); err != nil {
+		t.Fatal(err)
+	}
+
+	handler := newHandler(db, defaultHeartbeatTimeout)
+	request := func(workerID string) *httptest.ResponseRecorder {
+		body := strings.NewReader(fmt.Sprintf(`{"worker_id":%q}`, workerID))
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/workers/request-work", body))
+		return rec
+	}
+	assertAssignment := func(rec *httptest.ResponseRecorder, wantRunID string) {
+		t.Helper()
+		var work workResponse
+		if err := json.NewDecoder(rec.Body).Decode(&work); err != nil || rec.Code != http.StatusOK || work.RunID.String() != wantRunID {
+			t.Fatalf("expected run %s, got status %d and run %s (decode error %v)", wantRunID, rec.Code, work.RunID, err)
+		}
+	}
+
+	if rec := request("00000000-0000-0000-0000-000000000000"); rec.Code != http.StatusNotFound {
+		t.Fatalf("unregistered worker returned %d: %s", rec.Code, rec.Body)
+	}
+
+	type claim struct {
+		workerID string
+		response *httptest.ResponseRecorder
+	}
+	var workerIDs [2]string
+	for i := range workerIDs {
+		if err := db.QueryRow(ctx, "INSERT INTO workers DEFAULT VALUES RETURNING worker_id::text").Scan(&workerIDs[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	claims := make(chan claim, len(workerIDs))
+	for _, workerID := range workerIDs {
+		go func() { claims <- claim{workerID: workerID, response: request(workerID)} }()
+	}
+
+	first, second := <-claims, <-claims
+	if first.response.Code == http.StatusNoContent {
+		first, second = second, first
+	}
+	if first.response.Code != http.StatusOK || second.response.Code != http.StatusNoContent {
+		t.Fatalf("expected one assignment and one empty result, got %d and %d", first.response.Code, second.response.Code)
+	}
+	assertAssignment(first.response, runID)
+	assertAssignment(request(first.workerID), runID)
+	var owner, status string
+	var assignedAt time.Time
+	if err := db.QueryRow(ctx, "SELECT worker_id::text, status, assigned_at FROM runs").Scan(&owner, &status, &assignedAt); err != nil {
+		t.Fatal(err)
+	}
+	if owner != first.workerID || status != "assigned" {
+		t.Fatalf("unexpected assignment: worker %s, status %s", owner, status)
+	}
+
+	var pendingRunID string
+	if err := db.QueryRow(ctx, `
+		INSERT INTO runs (workflow_name, input, created_at)
+		VALUES ('test', '{}', NOW() + INTERVAL '1 minute')
+		RETURNING run_id::text
+	`).Scan(&pendingRunID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(ctx, `
+		UPDATE workers SET last_heartbeat = NOW() - INTERVAL '1 minute' WHERE worker_id = $1::text::uuid
+	`, first.workerID); err != nil {
+		t.Fatal(err)
+	}
+
+	assertAssignment(request(second.workerID), runID)
+	var reassignedAt time.Time
+	if err := db.QueryRow(ctx, `
+		SELECT worker_id::text, assigned_at FROM runs WHERE run_id = $1::text::uuid
+	`, runID).Scan(&owner, &reassignedAt); err != nil {
+		t.Fatal(err)
+	}
+	if owner != second.workerID || !reassignedAt.After(assignedAt) {
+		t.Fatalf("unexpected reassignment: worker %s, assigned at %v", owner, reassignedAt)
+	}
+	assertAssignment(request(first.workerID), pendingRunID)
 }

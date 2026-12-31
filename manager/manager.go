@@ -9,16 +9,23 @@ import (
 	"os"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/joho/godotenv"
 )
 
+const defaultHeartbeatTimeout = 30 * time.Second
+
 type workerMessage struct {
 	WorkerID pgtype.UUID `json:"worker_id"`
 }
 
-func newHandler(db *pgxpool.Pool) http.Handler {
+type workResponse struct {
+	RunID pgtype.UUID `json:"run_id"`
+}
+
+func newHandler(db *pgxpool.Pool, heartbeatTimeout time.Duration) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("POST /workers/register", func(w http.ResponseWriter, r *http.Request) {
@@ -66,7 +73,87 @@ func newHandler(db *pgxpool.Pool) http.Handler {
 		w.WriteHeader(http.StatusNoContent)
 	})
 
+	mux.HandleFunc("POST /workers/request-work", func(w http.ResponseWriter, r *http.Request) {
+		var worker workerMessage
+		if err := json.NewDecoder(r.Body).Decode(&worker); err != nil || !worker.WorkerID.Valid {
+			http.Error(w, "valid worker_id required", http.StatusBadRequest)
+			return
+		}
+
+		work, err := requestWork(r.Context(), db, worker.WorkerID, heartbeatTimeout)
+		if errors.Is(err, pgx.ErrNoRows) {
+			http.Error(w, "worker not found", http.StatusNotFound)
+			return
+		}
+		if err != nil {
+			log.Printf("request work: %v", err)
+			http.Error(w, "could not assign work", http.StatusInternalServerError)
+			return
+		}
+		if !work.RunID.Valid {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(work)
+	})
+
 	return mux
+}
+
+func requestWork(ctx context.Context, db *pgxpool.Pool, workerID pgtype.UUID, heartbeatTimeout time.Duration) (workResponse, error) {
+	var work workResponse
+	tx, err := db.Begin(ctx)
+	if err != nil {
+		return work, err
+	}
+	defer tx.Rollback(ctx)
+
+	// Serialize requests from the same worker so retries return the existing assignment.
+	var workerExists bool
+	if err := tx.QueryRow(ctx, `
+		SELECT TRUE FROM workers WHERE worker_id = $1 FOR NO KEY UPDATE
+	`, workerID).Scan(&workerExists); err != nil {
+		return work, err
+	}
+
+	err = tx.QueryRow(ctx, `
+		SELECT run_id FROM runs
+		WHERE worker_id = $1 AND status = 'assigned'
+		ORDER BY assigned_at, run_id
+		LIMIT 1
+	`, workerID).Scan(&work.RunID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		// Lock a timed-out owner through the handoff so a concurrent heartbeat
+		// either refreshes the owner first or arrives after the reassignment.
+		err = tx.QueryRow(ctx, `
+			UPDATE runs
+			SET worker_id = $1, status = 'assigned', assigned_at = statement_timestamp()
+			WHERE run_id = (
+				SELECT run_id FROM runs
+				WHERE status = 'pending'
+				   OR (status = 'assigned' AND EXISTS (
+						SELECT 1 FROM workers AS owner
+						WHERE owner.worker_id = runs.worker_id
+						  AND owner.last_heartbeat < statement_timestamp() - make_interval(secs => $2)
+						FOR SHARE OF owner SKIP LOCKED
+				   ))
+				ORDER BY created_at, run_id
+				LIMIT 1
+				FOR UPDATE SKIP LOCKED
+			)
+			RETURNING run_id
+		`, workerID, heartbeatTimeout.Seconds()).Scan(&work.RunID)
+		if errors.Is(err, pgx.ErrNoRows) {
+			err = nil
+		}
+	}
+	if err != nil {
+		return work, err
+	}
+
+	return work, tx.Commit(ctx)
 }
 
 func main() {
@@ -95,9 +182,17 @@ func main() {
 		addr = "127.0.0.1:8080"
 	}
 
+	heartbeatTimeout := defaultHeartbeatTimeout
+	if value := os.Getenv("HEARTBEAT_TIMEOUT"); value != "" {
+		heartbeatTimeout, err = time.ParseDuration(value)
+		if err != nil || heartbeatTimeout <= 0 {
+			log.Fatal("HEARTBEAT_TIMEOUT must be a positive duration, e.g. 30s")
+		}
+	}
+
 	server := &http.Server{
 		Addr:              addr,
-		Handler:           newHandler(db),
+		Handler:           newHandler(db, heartbeatTimeout),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 

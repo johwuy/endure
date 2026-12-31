@@ -118,6 +118,33 @@ func postWorkerMessage(client *http.Client, url string, message workerMessage) (
 	return client.Do(req)
 }
 
+func (w *worker) completeRun(client *http.Client, managerURL, runID string) error {
+	if runID == "" || runID != w.runID {
+		return nil
+	}
+
+	resp, err := postWorkerMessage(client, managerURL+"/workers/complete-run", workerMessage{
+		WorkerID: w.id,
+		RunID:    runID,
+	})
+	if err != nil {
+		return fmt.Errorf("complete run %s: %w", runID, err)
+	}
+	defer resp.Body.Close()
+
+	switch resp.StatusCode {
+	case http.StatusNoContent:
+		log.Printf("completed run %s (worker %s)", runID, w.id)
+		w.runID = ""
+	case http.StatusConflict:
+		log.Printf("lost assignment for run %s (worker %s)", runID, w.id)
+		w.runID = ""
+	default:
+		return fmt.Errorf("complete run %s: unexpected status %s", runID, resp.Status)
+	}
+	return nil
+}
+
 func (w *worker) pollWork(client *http.Client, managerURL string) error {
 	ownsRun, err := heartbeat(client, managerURL, w.id, w.runID)
 	if err != nil {

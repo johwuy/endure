@@ -44,6 +44,42 @@ func TestRegisterAndHeartbeat(t *testing.T) {
 	}
 }
 
+func TestCompleteRunUpdatesWorkerAssignment(t *testing.T) {
+	const workerID = "f4af669f-f14e-4f49-977b-1b4f347efeb0"
+	const runID = "cc2c335c-cca4-4a0d-9ed3-10f493f791c0"
+	for _, test := range []struct {
+		name       string
+		reportedID string
+		status     int
+		wantRunID  string
+		wantError  bool
+	}{
+		{"completed", runID, http.StatusNoContent, "", false},
+		{"ownership lost", runID, http.StatusConflict, "", false},
+		{"manager unavailable", runID, http.StatusServiceUnavailable, runID, true},
+		{"old completion", "bd33c104-e341-4ce7-86db-d267ef506529", 0, runID, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			w := worker{id: workerID, runID: runID}
+			called := false
+			handler := http.HandlerFunc(func(response http.ResponseWriter, r *http.Request) {
+				called = true
+				var message workerMessage
+				if r.Method != http.MethodPost || r.URL.Path != "/workers/complete-run" ||
+					json.NewDecoder(r.Body).Decode(&message) != nil || message.WorkerID != workerID || message.RunID != runID {
+					t.Fatalf("unexpected completion request: %s %s with %+v", r.Method, r.URL.Path, message)
+				}
+				response.WriteHeader(test.status)
+			})
+			client := &http.Client{Transport: handlerTransport{handler: handler}}
+			err := w.completeRun(client, "http://manager", test.reportedID)
+			if w.runID != test.wantRunID || (err != nil) != test.wantError || called != (test.status != 0) {
+				t.Fatalf("completion left worker with run %q, error %v, request sent %t", w.runID, err, called)
+			}
+		})
+	}
+}
+
 func TestPollWorkTracksAssignment(t *testing.T) {
 	const workerID = "f4af669f-f14e-4f49-977b-1b4f347efeb0"
 	const firstRun = "cc2c335c-cca4-4a0d-9ed3-10f493f791c0"

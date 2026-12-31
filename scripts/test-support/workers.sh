@@ -2,7 +2,7 @@
 
 export ENDURE_TEST_DIR="/tmp/endure-outage-$UID"
 
-is_worker_id() {
+is_uuid() {
   [[ "$1" =~ ^[[:xdigit:]]{8}(-[[:xdigit:]]{4}){3}-[[:xdigit:]]{12}$ ]]
 }
 
@@ -29,7 +29,7 @@ tm() { tmux -S "$ENDURE_TEST_DIR/tmux.sock" "$@"; }
 db() {
   docker compose exec -T postgres sh -c '
     exec psql -X -v ON_ERROR_STOP=1 -At -U "$POSTGRES_USER" -d endure_test "$@"
-  ' sh "$@"
+  ' sh "$@" </dev/null
 }
 
 free_port() {
@@ -92,10 +92,17 @@ has_window() {
 stop_session() {
   local log id status=0
   tm kill-session -t "$session" 2>/dev/null || true
+  if [[ -f "$ENDURE_TEST_DIR/runs" ]]; then
+    while IFS= read -r id; do
+      if is_uuid "$id"; then
+        db -c "DELETE FROM runs WHERE run_id = '$id';" || status=1
+      fi
+    done < "$ENDURE_TEST_DIR/runs"
+  fi
   for log in "$ENDURE_TEST_DIR"/worker-*.log; do
     [[ -f "$log" ]] || continue
     id=$(registered_id "$log")
-    if is_worker_id "$id"; then
+    if is_uuid "$id"; then
       db -c "DELETE FROM workers WHERE worker_id = '$id';" || status=1
     fi
   done
@@ -103,9 +110,25 @@ stop_session() {
   if [[ "$status" -eq 0 ]]; then
     rm -rf "$ENDURE_TEST_DIR"
   else
-    echo "Worker cleanup failed. Run stop again to retry." >&2
+    echo "Test data cleanup failed. Run stop again to retry." >&2
   fi
   return "$status"
+}
+
+create_task() {
+  local id
+  if ! tm has-session -t "$session" 2>/dev/null; then
+    echo "Start a worker test session before creating a task." >&2
+    return 1
+  fi
+  id=$(db -q -c "
+    INSERT INTO runs (workflow_name, input)
+    VALUES ('test-task', '{}'::jsonb)
+    RETURNING run_id;
+  ")
+  is_uuid "$id"
+  printf '%s\n' "$id" >> "$ENDURE_TEST_DIR/runs"
+  printf 'Created pending run %s\n' "$id"
 }
 
 start_proxy() {
@@ -150,7 +173,7 @@ spawn_worker() (
   log="$ENDURE_TEST_DIR/worker-$slot.log"
   wait_for_worker_log "$log" 'registered as worker '
   id=$(registered_id "$log")
-  is_worker_id "$id"
+  is_uuid "$id"
   printf 'Worker %s: %s\n' "$slot" "$id"
 )
 
@@ -259,7 +282,7 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
   set -euo pipefail
   case "${1:-}" in
     kill-worker|disconnect-worker|reconnect-worker)
-      if [[ $# -ne 2 ]] || ! is_worker_id "$2"; then
+      if [[ $# -ne 2 ]] || ! is_uuid "$2"; then
         echo "Usage: bash scripts/test.sh $1 WORKER_ID" >&2
         exit 2
       fi
@@ -275,6 +298,10 @@ if [[ "${BASH_SOURCE[0]}" == "$0" ]]; then
     spawn-worker)
       cd "$(dirname "${BASH_SOURCE[0]}")/../.."
       spawn_worker
+      ;;
+    create-task)
+      configure_test_database
+      create_task
       ;;
     logs)
       if [[ ! -f "$ENDURE_TEST_DIR/manager.log" ]]; then

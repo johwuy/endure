@@ -11,6 +11,7 @@ Usage: bash scripts/test.sh start [WORKER_COUNT]
 
 Actions:
        bash scripts/test.sh spawn-worker
+       bash scripts/test.sh create-task
        bash scripts/test.sh kill-worker WORKER_ID
        bash scripts/test.sh disconnect-worker WORKER_ID
        bash scripts/test.sh reconnect-worker WORKER_ID
@@ -30,7 +31,7 @@ case "${1:-}" in
     if [[ $# -gt 1 ]]; then usage >&2; exit 2; fi
     exec bash "$scripts_dir/test-support/workers.sh" "${1:-1}"
     ;;
-  logs|stop|spawn-worker|kill-worker|disconnect-worker|reconnect-worker)
+  logs|stop|spawn-worker|create-task|kill-worker|disconnect-worker|reconnect-worker)
     exec bash "$scripts_dir/test-support/workers.sh" "$@"
     ;;
   test-worker-outage)

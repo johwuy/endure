@@ -3,7 +3,7 @@ set -euo pipefail
 
 source "$(dirname "${BASH_SOURCE[0]}")/../test-support/workers.sh"
 
-if ! { [[ $# -eq 2 ]] && is_worker_id "$1" && [[ "$2" =~ ^[0-9]+$ ]]; } &&
+if ! { [[ $# -eq 2 ]] && is_uuid "$1" && [[ "$2" =~ ^[0-9]+$ ]]; } &&
    ! { [[ $# -eq 1 ]] && [[ "$1" =~ ^[0-9]+$ ]]; }; then
   cat >&2 <<'HELP'
 Usage: bash scripts/test.sh test-worker-outage WORKER_ID OUTAGE_SECONDS

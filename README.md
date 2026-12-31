@@ -67,4 +67,6 @@ The fault-injection harness also requires Bash, tmux, Python 3, and curl. To sim
 bash scripts/test.sh test-worker-outage 15
 ```
 
-To experiment with multiple workers, see `bash scripts/test.sh --help`.
+To create a pending test run, start a test session and run `bash scripts/test.sh create-task`. The command prints the run ID. `bash scripts/test.sh stop` removes runs created by the session.
+
+For other test harness commands, see `bash scripts/test.sh --help`.

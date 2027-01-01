@@ -146,24 +146,12 @@ func completeRun(ctx context.Context, db *pgxpool.Pool, completion completionReq
 	result, err := db.Exec(ctx, `
 		UPDATE runs
 		SET status = 'completed'
-		WHERE run_id = $1 AND worker_id = $2 AND status = 'assigned'
+		WHERE run_id = $1 AND worker_id = $2 AND status IN ('assigned', 'completed')
 	`, completion.RunID, completion.WorkerID)
 	if err != nil {
 		return false, err
 	}
-	if result.RowsAffected() > 0 {
-		return true, nil
-	}
-
-	// A retry can arrive after the first response was lost.
-	var completed bool
-	err = db.QueryRow(ctx, `
-		SELECT EXISTS (
-			SELECT 1 FROM runs
-			WHERE run_id = $1 AND worker_id = $2 AND status = 'completed'
-		)
-	`, completion.RunID, completion.WorkerID).Scan(&completed)
-	return completed, err
+	return result.RowsAffected() > 0, nil
 }
 
 func recordHeartbeat(ctx context.Context, db *pgxpool.Pool, heartbeat heartbeatRequest) (heartbeatResponse, error) {
@@ -212,6 +200,8 @@ func requestWork(ctx context.Context, db *pgxpool.Pool, workerID pgtype.UUID, he
 		return work, err
 	}
 
+	// Check for an existing assignment first to make retries idempotent.
+	// If the response was lost, return the assigned run so the retry doesn't claim another.
 	err = tx.QueryRow(ctx, `
 		SELECT run_id FROM runs
 		WHERE worker_id = $1 AND status = 'assigned'

@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -15,6 +17,12 @@ func (transport handlerTransport) RoundTrip(req *http.Request) (*http.Response, 
 	rec := httptest.NewRecorder()
 	transport.handler.ServeHTTP(rec, req)
 	return rec.Result(), nil
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (fn roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return fn(req)
 }
 
 func TestRegisterAndHeartbeat(t *testing.T) {
@@ -77,6 +85,54 @@ func TestCompleteRunUpdatesWorkerAssignment(t *testing.T) {
 				t.Fatalf("completion left worker with run %q, error %v, request sent %t", w.runID, err, called)
 			}
 		})
+	}
+}
+
+func TestRetryCompletionAfterConnectionDropsBeforeDelivery(t *testing.T) {
+	const workerID = "f4af669f-f14e-4f49-977b-1b4f347efeb0"
+	const runID = "cc2c335c-cca4-4a0d-9ed3-10f493f791c0"
+	w := worker{id: workerID, runID: runID}
+
+	managerCalls := 0
+	manager := handlerTransport{handler: http.HandlerFunc(func(response http.ResponseWriter, r *http.Request) {
+		managerCalls++
+		response.WriteHeader(http.StatusNoContent)
+	})}
+	var attempts []workerMessage
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		if req.Method != http.MethodPost || req.URL.Path != "/workers/complete-run" {
+			t.Fatalf("unexpected request: %s %s", req.Method, req.URL.Path)
+		}
+		body, err := req.GetBody()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer body.Close()
+		var message workerMessage
+		if err := json.NewDecoder(body).Decode(&message); err != nil {
+			t.Fatal(err)
+		}
+		attempts = append(attempts, message)
+		if len(attempts) == 1 {
+			req.Body.Close()
+			return nil, net.ErrClosed
+		}
+		return manager.RoundTrip(req)
+	})}
+
+	err := w.completeRun(client, "http://manager", runID)
+	if !errors.Is(err, net.ErrClosed) || w.runID != runID || managerCalls != 0 {
+		t.Fatalf("first attempt left run %q, error %v, and %d manager calls", w.runID, err, managerCalls)
+	}
+	if err := w.completeRun(client, "http://manager", w.runID); err != nil {
+		t.Fatalf("retry failed: %v", err)
+	}
+	want := workerMessage{WorkerID: workerID, RunID: runID}
+	if len(attempts) != 2 || attempts[0] != want || attempts[1] != want || managerCalls != 1 {
+		t.Fatalf("expected two attempts with %+v and one delivery, got %+v and %d deliveries", want, attempts, managerCalls)
+	}
+	if w.runID != "" {
+		t.Fatalf("worker still assigned to %q after successful retry", w.runID)
 	}
 }
 
